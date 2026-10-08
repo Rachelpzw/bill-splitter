@@ -324,6 +324,8 @@ function rates() {
   return Object.assign(base, (data() && data().rates) || {});
 }
 function expenses() { return ((data() && data().expenses) || []).filter(e => !e.deleted); }
+/* 已完成的转账记录（成员之间私下已转的钱），每条 {id,from,to,amount,by,createdAt} */
+function transfers() { return ((data() && data().transfers) || []).filter(t => t && t.from && t.to && t.from !== t.to && Number(t.amount) > 0); }
 function nameOf(id) { const m = members().find(x => x.id === id); return m ? m.name : '（已删除）'; }
 function idxOf(id) { return members().findIndex(x => x.id === id); }
 
@@ -370,6 +372,25 @@ function planTransfers(net) {
     if (cr[j].v < 0.005) j++;
   }
   return out;
+}
+/* 把「已私下转账」从账面差额里扣掉，得到最新的待结算净差额。
+   规则：某人转出的钱 = 他的债务已还了一部分 → 净差额增加；收到的钱 = 别人还他了 → 净差额减少。
+   即 effective[m] = net[m] + 转出[m] - 转入[m]。所有 effective 之和仍为 0，账不会漏。 */
+function effectiveNet() {
+  const { net } = totals();
+  const out = {};
+  members().forEach(m => out[m.id] = net[m.id] || 0);
+  transfers().forEach(t => {
+    if (out[t.from] !== undefined) out[t.from] = Math.round((out[t.from] + Number(t.amount)) * 100) / 100;
+    if (out[t.to] !== undefined) out[t.to] = Math.round((out[t.to] - Number(t.amount)) * 100) / 100;
+  });
+  return out;
+}
+/* 每个人私下已转给别人的净金额（收 - 付），用于明细展示 */
+function transferNetOf(id) {
+  let v = 0;
+  transfers().forEach(t => { if (t.from === id) v -= Number(t.amount); if (t.to === id) v += Number(t.amount); });
+  return Math.round(v * 100) / 100;
 }
 
 /* ================= 云端同步（免登录：账本 ID + 6 位口令） ================= */
@@ -428,6 +449,7 @@ function mergeData(local, remote) {
     currencies: mergeCurrencies(b.currencies, local.currencies),
     members: (b.members || []).slice(),
     expenses: (b.expenses || []).slice(),
+    transfers: (b.transfers || []).slice(),
     updatedAt: Date.now()
   };
   const mids = {};
@@ -442,6 +464,12 @@ function mergeData(local, remote) {
   });
   out.expenses = Object.keys(emap).map(k => emap[k])
     .sort((x, y) => String(x.date || '').localeCompare(String(y.date || '')) || ((Number(x.createdAt) || 0) - (Number(y.createdAt) || 0)));
+
+  /* 转账记录：远程为准，本地有但远程没有的也补进来（按 id 去重） */
+  const tmap = {};
+  out.transfers.forEach(t => tmap[t.id] = t);
+  (local.transfers || []).forEach(t => { if (!tmap[t.id]) tmap[t.id] = t; });
+  out.transfers = Object.keys(tmap).map(k => tmap[k]);
   return out;
 }
 
@@ -816,35 +844,93 @@ function viewSettle() {
   const ms = members();
   if (!ms.length) return '<div class="card center muted">还没有成员</div>';
   const rows = ms.map((m, i) => {
-    const v = net[m.id], cls = v > 0.005 ? 'pos' : v < -0.005 ? 'neg' : 'flat';
+    const v = net[m.id], tn = transferNetOf(m.id);
+    const cls = v > 0.005 ? 'pos' : v < -0.005 ? 'neg' : 'flat';
     const txt = v > 0.005 ? '应收回 ¥' + money(v) : v < -0.005 ? '应支付 ¥' + money(-v) : '已平';
+    const tcol = tn > 0 ? `已收 ¥${money(tn)}` : tn < 0 ? `已付 ¥${money(-tn)}` : '';
     return `<tr>
       <td><span class="avatar" style="background:${colorOf(i)};display:inline-flex;vertical-align:middle;margin-right:6px">${esc(m.name.slice(0, 1))}</span>${esc(m.name)}</td>
       <td>¥${money(owed[m.id])}</td><td>¥${money(paid[m.id])}</td>
       <td><span class="pill ${cls}">¥${money(v)}</span></td>
-      <td style="text-align:left" class="mini">${txt}</td></tr>`;
+      <td style="text-align:left" class="mini">${txt}${tcol ? ' · <span style="color:var(--muted)">' + tcol + '</span>' : ''}</td></tr>`;
   }).join('');
-  const plan = planTransfers(net);
+  const sumOwed = ms.reduce((a, m) => a + owed[m.id], 0);
+  const sumPaid = ms.reduce((a, m) => a + paid[m.id], 0);
+
+  /* 已转账记录区块 */
+  const ts = transfers();
+  const trows = ts.length ? ts.slice().reverse().map(t => `
+      <div class="split-line"><span class="avatar" style="background:${colorOf(idxOf(t.from))}">${esc(nameOf(t.from).slice(0, 1))}</span>
+        <span class="nm">${esc(nameOf(t.from))} 转给 ${esc(nameOf(t.to))} <b>¥${money(t.amount)}</b></span>
+        <button class="danger" style="padding:3px 8px;font-size:12px" onclick="delTransfer('${t.id}')">删除</button></div>`).join('')
+    : '<div class="muted">还没有记录私下转账</div>';
+  const tTotal = Math.round(ts.reduce((a, t) => a + Number(t.amount), 0) * 100) / 100;
+  const opts = ms.map(m => `<option value="${m.id}">${esc(m.name)}</option>`).join('');
+  const transferCard = `<div class="card">
+      <h3 style="font-size:15px">已转账记录（私下已转的钱）</h3>
+      <div class="mini mt">记下谁已经给谁转了多少，下面的「最新最优转账方案」会自动扣掉这些，只显示还差多少要转。</div>
+      <div class="row mt">
+        <select id="tf_from">${opts}</select>
+        <span class="mini">转给</span>
+        <select id="tf_to">${opts}</select>
+        <span class="mini">¥</span>
+        <input type="text" inputmode="decimal" id="tf_amt" placeholder="金额" style="width:90px">
+        <button class="ghost" onclick="addTransfer()">添加</button>
+      </div>
+      <div class="mt">${trows}</div>
+      <div class="mini mt">共记了 ${ts.length} 笔，合计 ¥${money(tTotal)}</div>
+    </div>`;
+
+  /* 最新最优方案：用扣掉已转账后的净差额 */
+  const eff = effectiveNet();
+  const plan = planTransfers(eff);
   const planHtml = plan.length ? plan.map(p => `
       <div class="split-line"><span class="avatar" style="background:${colorOf(idxOf(p.from))}">${esc(nameOf(p.from).slice(0, 1))}</span>
         <span class="nm">${esc(nameOf(p.from))} <span class="mini">转给</span> ${esc(nameOf(p.to))}</span>
         <b>¥${money(p.amt)}</b></div>`).join('')
     : '<div class="center muted">所有人都已平账 🎉</div>';
-  const sumOwed = ms.reduce((a, m) => a + owed[m.id], 0);
-  const sumPaid = ms.reduce((a, m) => a + paid[m.id], 0);
   const planText = plan.map(p => nameOf(p.from) + ' 转给 ' + nameOf(p.to) + ' ¥' + money(p.amt)).join('\\n');
+  const planCard = `<div class="card">
+      <h3 style="font-size:15px">最新最优转账方案（${plan.length} 笔即可结清）</h3>
+      <div class="mini mt">已计入 ${ts.length} 笔私下转账（合计 ¥${money(tTotal)}），下面只需补转差额。</div>
+      <div class="mt">${planHtml}</div>
+      <button class="ghost wide mt" onclick="copyPlan()">复制结算清单</button>
+      <textarea id="plantext" class="hide">${esc(planText)}</textarea>
+    </div>`;
+
   return `
     <div class="card">
       <table><thead><tr><th>成员</th><th>应付</th><th>已付</th><th>差额</th><th style="text-align:left">怎么结</th></tr></thead>
       <tbody>${rows}</tbody></table>
       <div class="mini mt">合计应付 ¥${money(sumOwed)} · 合计已付 ¥${money(sumPaid)} · ${Math.abs(sumOwed - sumPaid) < 0.02 ? '✓ 账已平' : '⚠ 差 ¥' + money(sumOwed - sumPaid)}</div>
     </div>
-    <div class="card">
-      <h3 style="font-size:15px">最优转账方案（${plan.length} 笔转账即可结清）</h3>
-      <div class="mt">${planHtml}</div>
-      <button class="ghost wide mt" onclick="copyPlan()">复制结算清单</button>
-      <textarea id="plantext" class="hide">${esc(planText)}</textarea>
-    </div>`;
+    ${transferCard}
+    ${planCard}`;
+}
+
+/* 添加一条「已私下转账」记录 */
+async function addTransfer() {
+  const f = $('#tf_from'), t = $('#tf_to'), a = $('#tf_amt');
+  if (!f || !t || !a) return;
+  const from = f.value, to = t.value, amt = mathNum(a.value, 2);
+  if (!from || !to) return say('请选择转出和转入的人', 'err');
+  if (from === to) return say('转出和转入不能是同一个人', 'err');
+  if (!(amt > 0)) return say('金额请填大于 0 的数字', 'err');
+  data().transfers = data().transfers || [];
+  data().transfers.push({ id: uid() + Date.now().toString(36).slice(-3), from, to, amount: amt, by: S.meId || '', createdAt: Date.now() });
+  data().updatedAt = Date.now();
+  const msg = '已记录转账：' + nameOf(from) + ' → ' + nameOf(to) + ' ¥' + money(amt);
+  a.value = '';
+  await commit(msg);
+  render();
+}
+/* 删除一条转账记录 */
+async function delTransfer(id) {
+  if (!confirm('删除这条转账记录？')) return;
+  data().transfers = (data().transfers || []).filter(x => x.id !== id);
+  data().updatedAt = Date.now();
+  await commit('已删除一条转账记录');
+  render();
 }
 
 function viewSettings() {
@@ -1098,7 +1184,7 @@ async function createLedger() {
   S.busy = true; render();
   const id = rid(12), code = code6();
   const ms = names.map(n => ({ id: uid(), name: n }));
-  const d = { v: 1, name: name, code: code, members: ms, expenses: [], rates: Object.assign({}, DEFAULT_RATES), updatedAt: Date.now() };
+  const d = { v: 1, name: name, code: code, members: ms, expenses: [], transfers: [], rates: Object.assign({}, DEFAULT_RATES), updatedAt: Date.now() };
   try {
     const r = await rpc('ledger_create', { p_id: id, p_code: code, p_data: d });
     if (!r || !r.ok) throw new Error(ERR_TEXT[r && r.err] || '创建失败');
