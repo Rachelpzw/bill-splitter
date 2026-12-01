@@ -230,6 +230,52 @@ const rid = n => { const s = 'abcdefghijkmnpqrstuvwxyz23456789'; let r = '';
 const code6 = () => { const s = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let r = '';
   for (let i = 0; i < 6; i++) r += s[Math.floor(Math.random() * s.length)]; return r; };
 const today = () => new Date().toISOString().slice(0, 10);
+
+/* 项目周期：在「设置」里填开始/结束年份后，记一笔的年份下拉就只显示这段时间；
+   没填则用当前年份（外加前后一年）兜底。 */
+function periodYears() {
+  const p = data() && data().period;
+  const cur = new Date().getFullYear();
+  let ys = [];
+  if (p && p.startYear && p.endYear && p.endYear >= p.startYear) {
+    for (let y = p.startYear; y <= p.endYear; y++) ys.push(y);
+  }
+  if (!ys.length) { ys = [cur - 1, cur, cur + 1]; }
+  if (!ys.includes(cur)) ys.push(cur);
+  ys.sort((a, b) => a - b);
+  return ys;
+}
+/* 把表单里的日期拆成年/月/日（非法时退回今天） */
+function dateParts() {
+  const p = (S.form && S.form.date || '').split('-').map(Number);
+  const now = new Date(), y = p[0], m = p[1], d = p[2];
+  return {
+    y: (y >= 1900 && y <= 2999) ? y : now.getFullYear(),
+    m: (m >= 1 && m <= 12) ? m : now.getMonth() + 1,
+    d: (d >= 1 && d <= 31) ? d : now.getDate()
+  };
+}
+function maxDay(y, m) { return new Date(y, m, 0).getDate(); }
+/* 改年/月/日任一选项后重组日期并刷新（日会按当月天数自动收缩） */
+function setDatePart(part, v) {
+  const p = dateParts();
+  v = Number(v);
+  if (part === 'y') p.y = v;
+  if (part === 'm') p.m = v;
+  if (part === 'd') p.d = v;
+  const mx = maxDay(p.y, p.m);
+  if (p.d > mx) p.d = mx;
+  S.form.date = p.y + '-' + String(p.m).padStart(2, '0') + '-' + String(p.d).padStart(2, '0');
+  render();
+}
+async function setPeriod(key, v) {
+  const n = Math.floor(Number(v));
+  data().period = data().period || {};
+  data().period[key] = (n >= 1900 && n <= 2999) ? n : null;
+  data().updatedAt = Date.now();
+  await commit('项目周期已更新');
+  render();
+}
 const COLOR = ['#2563eb','#0f7b46','#b45309','#7c3aed','#be123c','#0369a1','#a16207','#4d7c0f','#9333ea','#0e7490'];
 const colorOf = i => COLOR[i % COLOR.length];
 
@@ -316,7 +362,7 @@ function msgHtml() { return S.msg ? '<div class="banner ' + S.msgType + '">' + e
 
 /* ================= 账本数据 ================= */
 function data() { return S.ledger ? S.ledger.data : null; }
-function members() { return (data() && data().members) || []; }
+function members() { return ((data() && data().members) || []).filter(m => !m.deleted); }
 /* 汇率 = 内置默认值 ← 自定义币种自带值 ← 账本里改过的值 */
 function rates() {
   const base = Object.assign({}, DEFAULT_RATES);
@@ -450,11 +496,17 @@ function mergeData(local, remote) {
     members: (b.members || []).slice(),
     expenses: (b.expenses || []).slice(),
     transfers: (b.transfers || []).slice(),
+    period: b.period || {},
     updatedAt: Date.now()
   };
-  const mids = {};
-  out.members.forEach(m => mids[m.id] = 1);
-  (local.members || []).forEach(m => { if (!mids[m.id]) out.members.push(m); });
+  /* 成员：按 id 去重，取 updatedAt 较新的版本（删除标记能同步过去，不会被远程旧版本复活） */
+  const mmap = {};
+  out.members.forEach(m => mmap[m.id] = m);
+  (local.members || []).forEach(m => {
+    const cur = mmap[m.id];
+    if (!cur || (Number(m.updatedAt) || 0) >= (Number(cur.updatedAt) || 0)) mmap[m.id] = m;
+  });
+  out.members = Object.keys(mmap).map(k => mmap[k]);
 
   const emap = {};
   out.expenses.forEach(e => emap[e.id] = e);
@@ -639,7 +691,7 @@ function newForm() {
   return {
     date: today(), item: '', currency: 'CNY', amount: '', category: '',
     rateMode: 'table', manualRate: '', payer: S.meId || (ms[0] ? ms[0].id : ''),
-    mode: 'avg', selected: ms.map(m => m.id), shares
+    mode: 'avg', selected: [], shares
   };
 }
 /* 把已记录的一笔回填成表单（_editId 非空 = 编辑模式） */
@@ -654,7 +706,7 @@ function formFromExpense(e) {
   f.payer = ms.some(m => m.id === e.payer) ? e.payer : (ms[0] ? ms[0].id : '');
   f.mode = (e.mode === 'ratio' || e.mode === 'count') ? e.mode : 'avg';
   const sel = Object.keys(sh).filter(id => ms.some(m => m.id === id));
-  f.selected = sel.length ? sel : ms.map(m => m.id);
+  f.selected = sel;   // 只回填原记录里真实参与的成员；没有就保持全不选
   ms.forEach(m => { f.shares[m.id] = (sh[m.id] != null && Number(sh[m.id]) > 0) ? sh[m.id] : 1; });
   f._editId = e.id;
   f.category = e.category || classifyItem(e.item);
@@ -702,7 +754,20 @@ function viewAdd() {
     <div class="card">
       ${editBar}
       <div class="row">
-        <div style="flex:2"><label>日期</label><input type="date" value="${f.date}" onchange="S.form.date=this.value;render()"></div>
+        <div style="flex:2">
+          <label>日期（年 / 月 / 日）</label>
+          <div class="row" style="gap:6px">
+            <select onchange="setDatePart('y',this.value)" aria-label="年">
+              ${periodYears().map(y => `<option value="${y}" ${dateParts().y === y ? 'selected' : ''}>${y} 年</option>`).join('')}
+            </select>
+            <select onchange="setDatePart('m',this.value)" aria-label="月">
+              ${Array.from({ length: 12 }, (_, i) => i + 1).map(m => `<option value="${m}" ${dateParts().m === m ? 'selected' : ''}>${m} 月</option>`).join('')}
+            </select>
+            <select onchange="setDatePart('d',this.value)" aria-label="日">
+              ${Array.from({ length: maxDay(dateParts().y, dateParts().m) }, (_, i) => i + 1).map(d => `<option value="${d}" ${dateParts().d === d ? 'selected' : ''}>${d} 日</option>`).join('')}
+            </select>
+          </div>
+        </div>
         <div style="flex:1"><label>币种</label><select onchange="S.form.currency=this.value;render()">${curOpts}</select></div>
       </div>
       <label class="mt">花了什么</label>
@@ -998,6 +1063,17 @@ function viewSettings() {
       <div class="mini mt">示例：https://你的备用站.onrender.com/api/ledger</div>
     </div>
     <div class="card">
+      <h3 style="font-size:15px">项目周期（记一笔的年份下拉）</h3>
+      <div class="mini mt">填了开始 / 结束年份后，「记一笔」的年份下拉就只显示这段时间；不填则默认当前年份前后各一年。</div>
+      <div class="row mt">
+        <div style="flex:1"><label>开始年份</label>
+          <input type="number" inputmode="numeric" min="1900" max="2999" placeholder="如 ${new Date().getFullYear()}" value="${(data().period && data().period.startYear) || ''}" onchange="setPeriod('startYear',this.value)"></div>
+        <div style="flex:1"><label>结束年份</label>
+          <input type="number" inputmode="numeric" min="1900" max="2999" placeholder="如 ${new Date().getFullYear() + 1}" value="${(data().period && data().period.endYear) || ''}" onchange="setPeriod('endYear',this.value)"></div>
+      </div>
+      <div class="mini mt">清空两个框再保存即可恢复默认（不限制年份）。</div>
+    </div>
+    <div class="card">
       <h3 style="font-size:15px">账本</h3>
       <button class="ghost wide mt" onclick="renameLedger()">修改账本名称</button>
       <button class="ghost wide mt" onclick="manualPull()">立即刷新数据</button>
@@ -1122,7 +1198,7 @@ async function addExpense() {
   await commit(editId ? '已修改：' + f.item.trim() : '已保存：' + f.item.trim());
   S.form = newForm();
   S.busy = false;
-  if (editId) S.tab = 'list';    // 改完回到明细，方便确认结果
+  S.tab = 'list';    // 保存后回到明细（关闭记账表单），方便确认结果
   render();
 }
 /* 修改已记录的一笔 */
@@ -1184,7 +1260,7 @@ async function createLedger() {
   S.busy = true; render();
   const id = rid(12), code = code6();
   const ms = names.map(n => ({ id: uid(), name: n }));
-  const d = { v: 1, name: name, code: code, members: ms, expenses: [], transfers: [], rates: Object.assign({}, DEFAULT_RATES), updatedAt: Date.now() };
+  const d = { v: 1, name: name, code: code, members: ms, expenses: [], transfers: [], period: {}, rates: Object.assign({}, DEFAULT_RATES), updatedAt: Date.now() };
   try {
     const r = await rpc('ledger_create', { p_id: id, p_code: code, p_data: d });
     if (!r || !r.ok) throw new Error(ERR_TEXT[r && r.err] || '创建失败');
@@ -1302,7 +1378,8 @@ async function renameMember(id) {
 async function removeMember(id) {
   const used = expenses().some(e => (e.shares || {})[id] || e.payer === id);
   if (used && !confirm('这个成员已经有账目记录了，删除后相关记录会算不平。确定删除？')) return;
-  data().members = members().filter(m => m.id !== id);
+  const m = (data().members || []).find(x => x.id === id && !x.deleted);
+  if (m) { m.deleted = true; m.updatedAt = Date.now(); }  // 软删除：标记后 members() 会过滤掉，且能同步到云端
   data().updatedAt = Date.now();
   await commit('已删除成员'); render();
 }
